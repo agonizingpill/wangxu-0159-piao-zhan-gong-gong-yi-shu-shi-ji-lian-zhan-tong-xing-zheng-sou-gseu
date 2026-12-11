@@ -32,4 +32,18 @@ def demo(conn):
         except BusinessError as error:
             result = {"status": error.status, **error.payload()}
         results.append({"operation": route, "result": result})
+    # 保价单回放：恢复 V2 后按 Q1 的访展要求开单，B2 实付 45 元，B1 同覆盖仅 35 元。
+    conn.execute("UPDATE venues SET status='open',revision=revision+1 WHERE record_id='V2'")
+    guarantee_flow = [
+        ('issue-guarantee', 'operator', {'record_id': 'G1', 'query_id': 'Q1', 'pass_id': 'B2'}),
+        ('fund-allowance', 'admin', {'amount': 10}),
+        ('settle-guarantees', 'operator', {}),
+        ('get-guarantee', 'viewer', {'record_id': 'G1'}),
+    ]
+    for route, role, body in guarantee_flow:
+        try:
+            result = OPERATIONS[route][0](conn, body, role)
+        except BusinessError as error:
+            result = {"status": error.status, **error.payload()}
+        results.append({"operation": route, "result": result})
     return {"trace": results}

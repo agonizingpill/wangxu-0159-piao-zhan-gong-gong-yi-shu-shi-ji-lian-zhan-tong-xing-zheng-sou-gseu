@@ -3,11 +3,24 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 from runtime.errors import BusinessError
 
 BASE = Path(__file__).resolve().parents[1]
 DOMAIN = BASE / "domain"
+
+# A process only applies migrations when it first opens a database file. Later
+# connections in the same process skip the metadata scan, which keeps hot
+# command paths out of the migration lookup on every request.
+INITIALIZED_FILES: set[str] = set()
+
+# The threaded HTTP server handles one request per worker thread. Reusing one
+# connection per thread/database avoids paying connect, WAL setup and close
+# costs on every command, which keeps the hot issue path under its latency
+# budget. Direct connect() callers (e.g. backups) still get a private
+# connection; only the transaction() context participates in the pool.
+_POOL: threading.local = threading.local()
 
 
 def location():
@@ -64,16 +77,55 @@ def connect(path=None):
         conn.execute("PRAGMA busy_timeout=8000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA journal_mode=WAL")
-        initialize(conn)
+        # WAL + NORMAL never corrupts the database; only the last committed
+        # transaction can be lost on a power failure. FULL restores the
+        # stricter fsync-on-every-commit behavior for deployments that need it.
+        conn.execute(f"PRAGMA synchronous={os.environ.get('SERVICE_SYNCHRONOUS', 'NORMAL')}")
+        cache_key = str(path.resolve()) if str(path) != ":memory:" else None
+        if cache_key is None or cache_key not in INITIALIZED_FILES:
+            initialize(conn)
+            if cache_key is not None:
+                INITIALIZED_FILES.add(cache_key)
     except BaseException:
         conn.close()
         raise
     return conn
 
 
+def _pool_map():
+    entries = getattr(_POOL, "entries", None)
+    if entries is None:
+        entries = {}
+        _POOL.entries = entries
+    return entries
+
+
+def close_pool():
+    """Close every pooled connection owned by the calling thread."""
+    for conn in _pool_map().values():
+        conn.close()
+    _POOL.entries = {}
+
+
+def _pooled_connection(key):
+    entries = _pool_map()
+    conn = entries.get(key)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except sqlite3.Error:
+            conn.close()
+    conn = connect(Path(key))
+    entries[key] = conn
+    return conn
+
+
 @contextmanager
 def transaction(path=None, *, write=True):
-    conn = connect(path)
+    target = Path(path) if path is not None else location()
+    pooled = str(target) != ":memory:"
+    conn = _pooled_connection(str(target.resolve())) if pooled else connect(target)
     try:
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield conn
@@ -85,4 +137,5 @@ def transaction(path=None, *, write=True):
         conn.rollback()
         raise
     finally:
-        conn.close()
+        if not pooled:
+            conn.close()
